@@ -20,6 +20,8 @@ struct Accum {
     add_helper: usize,
     /// M-message sample period in ms
     mms: u32,
+    /// Samples one G/S/c message decodes to (the member count for a group)
+    samples_per_message: usize,
     /// Raw accumulated data bytes (timecode + sample data interleaved)
     data: Vec<u8>,
     /// M-message timecodes (stored separately because M-messages expand)
@@ -32,6 +34,7 @@ impl Accum {
             last_timecode: -1,
             add_helper: 1,
             mms: 0,
+            samples_per_message: 1,
             data: Vec::new(),
             timecodes: Vec::new(),
         }
@@ -194,7 +197,17 @@ pub fn parse_xrk(
     data: &[u8],
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<ParseResult, Error> {
+    parse_xrk_with_limit(data, progress, usize::MAX)
+}
+
+/// `parse_xrk` that gives up once the stream declares over `max_samples`.
+pub fn parse_xrk_with_limit(
+    data: &[u8],
+    progress: Option<&dyn Fn(usize, usize)>,
+    max_samples: usize,
+) -> Result<ParseResult, Error> {
     let mut state = ParserState::new();
+    state.max_samples = max_samples;
 
     // Pre-scan: learn channel structure from headers and count data sizes.
     // This allows pre-allocating accumulator Vecs to eliminate realloc churn
@@ -203,6 +216,9 @@ pub fn parse_xrk(
     state.apply_prescan_hints(&hints);
 
     let final_pos = scan_stream(data, &mut state, progress);
+    if state.samples > max_samples {
+        return Err(Error::TooManySamples { max: max_samples });
+    }
     if final_pos != data.len() {
         return Err(Error::InvalidData(format!(
             "Parser did not consume entire input: pos={}, len={}",
@@ -216,6 +232,11 @@ pub fn parse_xrk(
 
 /// Internal parser state.
 struct ParserState {
+    /// Samples declared so far, before timecode dedup.
+    samples: usize,
+    max_samples: usize,
+    /// How many CNF/ENF messages this stream is nested in.
+    depth: u8,
     /// Four accumulator categories:
     /// [0] = G messages (groups), [1] = S messages (samples),
     /// [2] = c messages (expansion), [3] = M messages (multi-sample)
@@ -289,6 +310,9 @@ impl PrescanResult {
 impl ParserState {
     fn new() -> Self {
         ParserState {
+            samples: 0,
+            max_samples: usize::MAX,
+            depth: 0,
             gc_data: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             channels: HashMap::new(),
             groups: HashMap::new(),
@@ -304,6 +328,13 @@ impl ParserState {
             last_v2_base_tc: HashMap::new(),
             last_v2_plus4_tc: HashMap::new(),
             c_var_pos: 0,
+        }
+    }
+
+    fn nested_in(parent: &Self) -> Self {
+        ParserState {
+            depth: parent.depth + 1,
+            ..Self::new()
         }
     }
 
@@ -433,6 +464,7 @@ impl ParserState {
         // (2 op + 4 tc + 2 idx + grp_size + 1 close)
         self.ensure_accum(0, idx);
         self.gc_data[0][idx].add_helper = 9 + grp_size;
+        self.gc_data[0][idx].samples_per_message = grp.channel_indices.len();
 
         // Assign group membership to channels
         let mut offset = 6; // initial offset within G message data
@@ -691,7 +723,7 @@ fn prescan_header_message(msg: &HeaderMessage, state: &mut ParserState, hints: &
     }
     if token == tokens::cnf() {
         // Recursively discover channels from CNF payload.
-        let mut sub_state = ParserState::new();
+        let mut sub_state = ParserState::nested_in(state);
         scan_stream(&msg.payload, &mut sub_state, None);
         for ch_info in sub_state.channels.values() {
             if !state.channels.contains_key(&ch_info.chs.index) {
@@ -714,19 +746,31 @@ fn prescan_header_message(msg: &HeaderMessage, state: &mut ParserState, hints: &
     }
 }
 
+/// CNF/ENF levels parsed below the file itself. Each level copies its payload
+/// and recurses, so the depth cannot be left to the file.
+const MAX_NESTING: u8 = 4;
+
+/// Bytes of an unrecognized run worth printing.
+const BAD_BYTES_SHOWN: usize = 16;
+
 /// Print accumulated bad bytes as a diagnostic warning.
 fn flush_bad_bytes(data: &[u8], bad_pos: usize, bad_count: usize) {
     if bad_count > 0 {
-        let end = (bad_pos + bad_count).min(data.len());
+        let end = (bad_pos + bad_count.min(BAD_BYTES_SHOWN)).min(data.len());
         let hex: Vec<String> = data[bad_pos..end]
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect();
         eprintln!(
-            "Bad bytes({} at {:x}): {}",
+            "Bad bytes({} at {:x}): {}{}",
             bad_count,
             bad_pos,
-            hex.join(", ")
+            hex.join(", "),
+            if bad_count > BAD_BYTES_SHOWN {
+                ", ..."
+            } else {
+                ""
+            }
         );
     }
 }
@@ -745,7 +789,7 @@ fn scan_stream(
     let progress_interval: usize = 8_000_000;
     let mut next_progress: usize = progress_interval;
 
-    while pos < len {
+    while pos < len && state.samples <= state.max_samples {
         if pos + 3 > len {
             if bad_count == 0 {
                 bad_pos = pos;
@@ -847,6 +891,10 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
         return;
     }
 
+    if state.depth >= MAX_NESTING && (token == tokens::cnf() || token == tokens::enf()) {
+        return;
+    }
+
     // CNF: recursive parse
     if token == tokens::cnf() {
         // Reset last_timecode for all accumulators (timecodes may restart)
@@ -857,7 +905,7 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
         }
 
         // Recursively parse the CNF payload
-        let mut sub_state = ParserState::new();
+        let mut sub_state = ParserState::nested_in(state);
         scan_stream(&msg.payload, &mut sub_state, None);
 
         // Merge CHS and GRP from sub-parse. A later CNF re-definition wins
@@ -886,7 +934,7 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
 
     // ENF: recursive parse — store sub-messages separately per ENF
     if token == tokens::enf() {
-        let mut sub_state = ParserState::new();
+        let mut sub_state = ParserState::nested_in(state);
         scan_stream(&msg.payload, &mut sub_state, None);
         // Store each ENF's sub-messages separately for expansion device extraction
         state.enf_sub_messages.push(sub_state.header_messages);
@@ -967,6 +1015,7 @@ fn try_parse_g_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[0][index];
+    state.samples += acc.samples_per_message;
     if timecode > acc.last_timecode {
         acc.last_timecode = timecode;
         // Append timecode + data (skip opcode 2 bytes, include tc+idx+data)
@@ -999,6 +1048,7 @@ fn try_parse_s_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[1][index];
+    state.samples += acc.samples_per_message;
     if timecode > acc.last_timecode {
         acc.last_timecode = timecode;
         acc.data
@@ -1035,6 +1085,11 @@ fn try_parse_m_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
         return None;
     }
 
+    // Without data the count is unbacked: 11 bytes would add 65535 timecodes.
+    if sample_size == 0 {
+        return None;
+    }
+
     let total_size = 10 + sample_size * count + 1; // header + data + ')'
     if pos + total_size > data.len() {
         return None;
@@ -1044,6 +1099,8 @@ fn try_parse_m_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[3][index];
+
+    state.samples += count;
 
     // Compute how many samples to skip (overlap with already-accepted data)
     let m_skip = if timecode <= acc.last_timecode && mms > 0 {
@@ -1111,6 +1168,7 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
                 return None;
             }
             let acc = &mut state.gc_data[2][index];
+            state.samples += acc.samples_per_message;
             if timecode > acc.last_timecode {
                 acc.last_timecode = timecode;
                 acc.data
@@ -1130,6 +1188,7 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             let b0 = data[pos + 11..pos + 13].to_vec();
             let b1 = data[pos + 13..pos + 15].to_vec();
             let low = channel_field & 0xF;
+            state.samples += 2;
             let entries = state.v2v3_by_cf.entry(channel_field).or_default();
             let pos_ctr = state.c_var_pos;
             state.c_var_pos = pos_ctr.wrapping_add(1);
@@ -1172,6 +1231,7 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
                 (None, None) => None,
             };
             if let Some(tc) = synth_tc {
+                state.samples += 1;
                 let entries = state.v2v3_by_cf.entry(channel_field).or_default();
                 let pos_ctr = state.c_var_pos;
                 entries.push((tc, b, 2, pos_ctr));
@@ -2363,6 +2423,62 @@ mod tests {
         let result = parse_xrk(&stream, None).unwrap();
         // M-message should be skipped since mms=0
         assert!(!result.channel_data.contains_key(&0));
+    }
+
+    // ── Untrusted input ────────────────────────────────────────────────
+
+    #[test]
+    fn an_m_message_without_sample_data_adds_no_timecodes() {
+        let chs = make_header_frame("CHS", 0, &make_chs_bytes(0, "X", "Zero", 1, 0, 1, 10_000));
+        let m_msg = make_m_message(1000, 0, u16::MAX, &[]);
+        let result = parse_xrk(&build_xrk_stream(&[chs], &[m_msg]), None).unwrap();
+        assert!(!result.channel_data.contains_key(&0));
+    }
+
+    fn assert_limit(stream: &[u8], samples: usize) {
+        assert!(parse_xrk_with_limit(stream, None, samples).is_ok());
+        assert!(matches!(
+            parse_xrk_with_limit(stream, None, samples - 1),
+            Err(Error::TooManySamples { .. })
+        ));
+    }
+
+    #[test]
+    fn the_sample_limit_counts_every_message_kind() {
+        let chs = |idx| {
+            make_header_frame(
+                "CHS",
+                0,
+                &make_chs_bytes(idx, "X", &format!("Ch {idx}"), 20, 2, 1, 10_000),
+            )
+        };
+        let m = make_m_message(0, 0, 5, &[0; 10]);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[m]), 5);
+        let s = |tc| make_s_message(tc, 0, &[0; 2]);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[s(1), s(2)]), 2);
+        let c = |tc| make_c_message(0, tc, &[0; 2]);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[c(1), c(2), c(3)]), 3);
+        let grp = make_header_frame("GRP", 0, &make_grp_payload(9, &[0, 1]));
+        let mut g = vec![b'(', b'G', 1, 0, 0, 0, 9, 0, 0, 0, 0, 0];
+        g.push(b')');
+        assert_limit(&build_xrk_stream(&[chs(0), chs(1), grp], &[g]), 2);
+        let v2 = make_c_message_raw(0, 8, 0x84, 8, 100, &[0; 4]);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[v2]), 2);
+    }
+
+    #[test]
+    fn deeply_nested_config_messages_do_not_exhaust_the_stack() {
+        let mut frame = make_header_frame("CNF", 0, &[]);
+        for _ in 0..5_000 {
+            frame = make_header_frame("CNF", 0, &frame);
+        }
+        assert!(parse_xrk(&frame, None).is_ok());
+    }
+
+    #[test]
+    fn a_large_run_of_unknown_bytes_is_skipped() {
+        let result = parse_xrk(&vec![0u8; 4 << 20], None).unwrap();
+        assert!(result.channels.is_empty());
     }
 
     // ── Decoder types ──────────────────────────────────────────────────

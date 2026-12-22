@@ -11,6 +11,8 @@ pub enum Error {
     Decompression(String),
     /// Invalid or corrupt data in the XRK stream.
     InvalidData(String),
+    /// The stream decodes to more samples than the caller allows.
+    TooManySamples { max: usize },
     /// Arrow conversion error (only with `arrow` feature).
     #[cfg(feature = "arrow")]
     Arrow(arrow::error::ArrowError),
@@ -22,6 +24,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "I/O error: {}", e),
             Error::Decompression(msg) => write!(f, "decompression error: {}", msg),
             Error::InvalidData(msg) => write!(f, "invalid data: {}", msg),
+            Error::TooManySamples { max } => write!(f, "more than {} samples", max),
             #[cfg(feature = "arrow")]
             Error::Arrow(e) => write!(f, "Arrow error: {}", e),
         }

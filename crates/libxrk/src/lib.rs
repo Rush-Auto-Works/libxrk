@@ -76,6 +76,14 @@ pub fn read_xrk(data: &[u8]) -> Result<XrkFile> {
     read_xrk_with_progress(data, None)
 }
 
+/// `read_xrk` for untrusted input: a stream that decodes to more than
+/// `max_samples` is [`Error::TooManySamples`], reported before the samples
+/// are held in memory. A few bytes can declare thousands of samples, so the
+/// input size alone does not bound the output.
+pub fn read_xrk_with_limit(data: &[u8], max_samples: usize) -> Result<XrkFile> {
+    read(data, None, max_samples)
+}
+
 /// Parse an XRK/XRZ file from a filesystem path.
 pub fn read_xrk_file(path: impl AsRef<Path>) -> Result<XrkFile> {
     let data = std::fs::read(path.as_ref())?;
@@ -87,11 +95,19 @@ pub fn read_xrk_with_progress(
     data: &[u8],
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<XrkFile> {
+    read(data, progress, usize::MAX)
+}
+
+fn read(
+    data: &[u8],
+    progress: Option<&dyn Fn(usize, usize)>,
+    max_samples: usize,
+) -> Result<XrkFile> {
     // Decompress if XRZ (zlib-compressed XRK)
     let data = decompress_if_zlib(data);
 
     // Parse with the Rust streaming parser
-    let mut result = parser::parse_xrk(&data, progress)?;
+    let mut result = parser::parse_xrk_with_limit(&data, progress, max_samples)?;
 
     // Compute non-GPS max end time before moving channel_data out
     let non_gps_max_end_time: Option<i64> = result
