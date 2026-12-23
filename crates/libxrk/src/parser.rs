@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use crate::error::Error;
-use crate::messages::{self, tokens, HeaderMessage, Payload};
+use crate::gps::GPS_CHANNEL_DEFS;
+use crate::messages::{self, tokens, ByteSums, HeaderFrame, HeaderMessage, Payload};
 use crate::payloads::chs::ChsPayload;
 use crate::payloads::grp::GrpPayload;
 use crate::payloads::lap::LapPayload;
@@ -16,6 +17,8 @@ use crate::tables;
 #[derive(Debug)]
 struct Accum {
     last_timecode: i32,
+    /// The `ParserState::restarts` that `last_timecode` belongs to.
+    restarts: u32,
     /// For S/G/c messages: stride = data_size + header overhead
     add_helper: usize,
     /// M-message sample period in ms
@@ -32,11 +35,19 @@ impl Accum {
     fn new() -> Self {
         Accum {
             last_timecode: -1,
+            restarts: 0,
             add_helper: 1,
             mms: 0,
             samples_per_message: 1,
             data: Vec::new(),
             timecodes: Vec::new(),
+        }
+    }
+
+    fn follow_restarts(&mut self, restarts: u32) {
+        if self.restarts != restarts {
+            self.restarts = restarts;
+            self.last_timecode = -1;
         }
     }
 }
@@ -230,13 +241,38 @@ pub fn parse_xrk_with_limit(
     state.finalize()
 }
 
+/// What a stored header message counts for against a sample limit. The shortest
+/// one takes 20 bytes of the stream, several times that in memory and up to two
+/// warnings; real logs hold a few hundred at most.
+pub const HEADER_SAMPLES: usize = 64;
+
+/// Size of one NAV-SOL record in the GPS messages.
+const GPS_RECORD_LEN: usize = 56;
+
+/// Diagnostics printed for one file. A crafted one can earn a line every few
+/// bytes.
+const MAX_WARNINGS: usize = 50;
+
+/// One sample from a V2 or V3 c-message, waiting for its channel.
+struct CSample {
+    timecode: i32,
+    bytes: [u8; 2],
+    /// 3 = V2(base), 2 = V3, 1 = V2(+4). Higher wins at a timecode collision.
+    priority: u8,
+}
+
 /// Internal parser state.
 struct ParserState {
-    /// Samples declared so far, before timecode dedup.
+    /// Samples declared so far, before timecode dedup. See `read_xrk_with_limit`
+    /// for what else counts.
     samples: usize,
     max_samples: usize,
-    /// How many CNF/ENF messages this stream is nested in.
+    warnings: usize,
+    /// How many CNF/ENF messages this stream is nested in. Only the header
+    /// messages of a nested stream are used, so it accumulates no data.
     depth: u8,
+    /// CNF messages so far. Each one lets timecodes start over.
+    restarts: u32,
     /// Four accumulator categories:
     /// [0] = G messages (groups), [1] = S messages (samples),
     /// [2] = c messages (expansion), [3] = M messages (multi-sample)
@@ -255,16 +291,24 @@ struct ParserState {
     /// ENF sub-messages: each entry is the sub-parsed messages from one ENF message
     enf_sub_messages: Vec<HashMap<u32, Vec<HeaderMessage>>>,
     /// Buffer for V2/V3 (c)-message variants — see spec/xrk_format.py
-    /// :_resolve_c_variants. Keyed by channel_field. Entries are
-    /// (synthesized_or_embedded_tc, sample_bytes, priority, file_order).
-    /// priority: 3 = V2(base), 2 = V3, 1 = V2(+4). Higher wins at tc collision.
-    v2v3_by_cf: HashMap<u16, Vec<(i32, Vec<u8>, u8, u32)>>,
+    /// :_resolve_c_variants. Keyed by channel_field, in file order.
+    v2v3_by_cf: HashMap<u16, Vec<CSample>>,
     /// Most-recent V2(base).tc per base ch_field (for V3 tc synthesis).
     last_v2_base_tc: HashMap<u16, (i32, u32)>,
     /// Most-recent V2(+4).tc per plus4 ch_field.
     last_v2_plus4_tc: HashMap<u16, (i32, u32)>,
     /// File-order counter for c-message variants.
     c_var_pos: u32,
+}
+
+impl CSample {
+    fn new(timecode: i32, bytes: [u8; 2], priority: u8) -> Self {
+        CSample {
+            timecode,
+            bytes,
+            priority,
+        }
+    }
 }
 
 /// Pre-scan results used to pre-allocate accumulator capacity.
@@ -312,7 +356,9 @@ impl ParserState {
         ParserState {
             samples: 0,
             max_samples: usize::MAX,
+            warnings: 0,
             depth: 0,
+            restarts: 0,
             gc_data: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             channels: HashMap::new(),
             groups: HashMap::new(),
@@ -331,10 +377,27 @@ impl ParserState {
         }
     }
 
-    fn nested_in(parent: &Self) -> Self {
-        ParserState {
-            depth: parent.depth + 1,
+    /// The state after scanning a CNF or ENF payload, on this state's budget.
+    fn scan_nested(&mut self, payload: &[u8]) -> Self {
+        let mut nested = ParserState {
+            depth: self.depth + 1,
+            samples: self.samples,
+            max_samples: self.max_samples,
+            warnings: self.warnings,
             ..Self::new()
+        };
+        scan_stream(payload, &mut nested, None);
+        self.warnings = nested.warnings;
+        nested
+    }
+
+    fn warn(&mut self, message: impl FnOnce() -> String) {
+        self.warnings += 1;
+        if self.warnings <= MAX_WARNINGS {
+            eprintln!("{}", message());
+        }
+        if self.warnings == MAX_WARNINGS {
+            eprintln!("Further warnings for this file are not shown");
         }
     }
 
@@ -363,8 +426,6 @@ impl ParserState {
     }
 
     fn register_chs(&mut self, chs: &ChsPayload) {
-        let idx = chs.index as usize;
-
         // A later re-definition of an existing index reflects the logger's
         // current configuration: the last write wins on names. The AIM
         // official sample renames "Temperature 1" -> "Exhaust Temp" in its
@@ -379,11 +440,13 @@ impl ParserState {
 
         // Warn for unknown unit types (I)
         if !tables::is_known_unit(chs.unit_type_byte) {
-            eprintln!(
-                "Unknown units[{}] for {}",
-                chs.unit_type_byte & 0x7F,
-                chs.long_name()
-            );
+            self.warn(|| {
+                format!(
+                    "Unknown units[{}] for {}",
+                    chs.unit_type_byte & 0x7F,
+                    chs.long_name()
+                )
+            });
         }
 
         // Warn for non-zero CHS padding bytes (I)
@@ -413,18 +476,37 @@ impl ParserState {
                     }
                 }
             }
-            eprintln!(
-                "CHS padding non-zero for channel {}: {}. \
-                 Please report at https://github.com/m3rlin45/libxrk/issues with your XRK file.",
-                chs.long_name(),
-                details.join(", ")
-            );
+            self.warn(|| {
+                format!(
+                    "CHS padding non-zero for channel {}: {}. \
+                     Please report at https://github.com/m3rlin45/libxrk/issues with your XRK file.",
+                    chs.long_name(),
+                    details.join(", ")
+                )
+            });
         }
 
         // Register in channel_sizes
         self.channel_sizes.insert(chs.index, chs.data_size);
 
-        // Set up accumulators for S, c, M message categories
+        if self.depth == 0 {
+            self.size_channel_accums(chs);
+        }
+
+        // Store channel info
+        self.channels
+            .entry(chs.index)
+            .or_insert_with(|| ChannelInfo {
+                chs: chs.clone(),
+                group_index: None,
+                group_offset: None,
+            });
+    }
+
+    /// Set up accumulators for S, c, M message categories
+    fn size_channel_accums(&mut self, chs: &ChsPayload) {
+        let idx = chs.index as usize;
+
         // S messages: add_helper = data_size + 9 (2 op + 4 tc + 2 idx + 1 close)
         self.ensure_accum(1, idx);
         self.gc_data[1][idx].add_helper = chs.data_size as usize + 9;
@@ -437,15 +519,6 @@ impl ParserState {
         self.ensure_accum(3, idx);
         self.gc_data[3][idx].add_helper = chs.data_size as usize;
         self.gc_data[3][idx].mms = chs.mms();
-
-        // Store channel info
-        self.channels
-            .entry(chs.index)
-            .or_insert_with(|| ChannelInfo {
-                chs: chs.clone(),
-                group_index: None,
-                group_offset: None,
-            });
     }
 
     fn register_grp(&mut self, grp: &GrpPayload) {
@@ -462,9 +535,11 @@ impl ParserState {
 
         // Set up G message accumulator: add_helper = 9 + grp_size
         // (2 op + 4 tc + 2 idx + grp_size + 1 close)
-        self.ensure_accum(0, idx);
-        self.gc_data[0][idx].add_helper = 9 + grp_size;
-        self.gc_data[0][idx].samples_per_message = grp.channel_indices.len();
+        if self.depth == 0 {
+            self.ensure_accum(0, idx);
+            self.gc_data[0][idx].add_helper = 9 + grp_size;
+            self.gc_data[0][idx].samples_per_message = grp.channel_indices.len();
+        }
 
         // Assign group membership to channels
         let mut offset = 6; // initial offset within G message data
@@ -587,6 +662,7 @@ impl ParserState {
 /// timecode dedup/overlap) which is intentional — extra capacity is harmless.
 fn prescan(data: &[u8], state: &mut ParserState) -> PrescanResult {
     let mut hints = PrescanResult::new();
+    let sums = ByteSums::new(data);
     let len = data.len();
     let mut pos: usize = 0;
 
@@ -696,9 +772,9 @@ fn prescan(data: &[u8], state: &mut ParserState) -> PrescanResult {
                 _ => {}
             }
         } else if op0 == b'<' && op1 == b'h' {
-            if let Ok((msg, consumed)) = HeaderMessage::parse(data, pos) {
-                prescan_header_message(&msg, state, &mut hints);
-                pos += consumed;
+            if let Ok(frame) = HeaderFrame::parse(data, pos, |a, b| sums.range(data, a, b)) {
+                prescan_header_message(&frame, state, &mut hints);
+                pos += frame.len;
                 continue;
             }
         }
@@ -710,21 +786,21 @@ fn prescan(data: &[u8], state: &mut ParserState) -> PrescanResult {
 }
 
 /// Handle a header message during prescan: register channels/groups, count GPS/GNFI bytes.
-fn prescan_header_message(msg: &HeaderMessage, state: &mut ParserState, hints: &mut PrescanResult) {
-    let token = msg.token;
+fn prescan_header_message(frame: &HeaderFrame, state: &mut ParserState, hints: &mut PrescanResult) {
+    let token = frame.token;
 
     if token == tokens::gps() || token == tokens::gps1() {
-        hints.gps_bytes += msg.payload.len();
+        hints.gps_bytes += frame.payload.len();
         return;
     }
     if token == tokens::gnfi() {
-        hints.gnfi_bytes += msg.payload.len();
+        hints.gnfi_bytes += frame.payload.len();
         return;
     }
     if token == tokens::cnf() {
-        // Recursively discover channels from CNF payload.
-        let mut sub_state = ParserState::nested_in(state);
-        scan_stream(&msg.payload, &mut sub_state, None);
+        // Recursively discover channels from CNF payload. Its samples are
+        // charged when the main scan reads it again.
+        let sub_state = state.scan_nested(frame.payload);
         for ch_info in sub_state.channels.values() {
             if !state.channels.contains_key(&ch_info.chs.index) {
                 state.register_chs(&ch_info.chs);
@@ -737,31 +813,36 @@ fn prescan_header_message(msg: &HeaderMessage, state: &mut ParserState, hints: &
         }
         return;
     }
+    if token != tokens::chs() && token != tokens::grp() {
+        return;
+    }
 
-    let payload = messages::dispatch_payload(msg);
-    match &payload {
+    match &messages::dispatch_payload(&frame.to_message()) {
         Payload::Chs(chs) => state.register_chs(chs),
         Payload::Grp(grp) => state.register_grp(grp),
         _ => {}
     }
 }
 
-/// CNF/ENF levels parsed below the file itself. Each level copies its payload
-/// and recurses, so the depth cannot be left to the file.
+/// CNF/ENF levels parsed below the file itself. Each level recurses, so the depth
+/// cannot be left to the file.
 const MAX_NESTING: u8 = 4;
 
 /// Bytes of an unrecognized run worth printing.
 const BAD_BYTES_SHOWN: usize = 16;
 
 /// Print accumulated bad bytes as a diagnostic warning.
-fn flush_bad_bytes(data: &[u8], bad_pos: usize, bad_count: usize) {
-    if bad_count > 0 {
+fn flush_bad_bytes(state: &mut ParserState, data: &[u8], bad_pos: usize, bad_count: usize) {
+    if bad_count == 0 {
+        return;
+    }
+    state.warn(|| {
         let end = (bad_pos + bad_count.min(BAD_BYTES_SHOWN)).min(data.len());
         let hex: Vec<String> = data[bad_pos..end]
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect();
-        eprintln!(
+        format!(
             "Bad bytes({} at {:x}): {}{}",
             bad_count,
             bad_pos,
@@ -771,8 +852,8 @@ fn flush_bad_bytes(data: &[u8], bad_pos: usize, bad_count: usize) {
             } else {
                 ""
             }
-        );
-    }
+        )
+    });
 }
 
 /// Scan the byte stream and populate the parser state.
@@ -782,6 +863,7 @@ fn scan_stream(
     state: &mut ParserState,
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> usize {
+    let sums = ByteSums::new(data);
     let len = data.len();
     let mut pos: usize = 0;
     let mut bad_pos: usize = 0;
@@ -803,12 +885,12 @@ fn scan_stream(
         let op1 = data[pos + 1];
 
         // Try to match opcodes
-        if op0 == b'(' {
+        if op0 == b'(' && state.depth == 0 {
             match op1 {
                 b'G' => {
                     // G message: group data
                     if let Some(consumed) = try_parse_g_message(data, pos, state) {
-                        flush_bad_bytes(data, bad_pos, bad_count);
+                        flush_bad_bytes(state, data, bad_pos, bad_count);
                         bad_count = 0;
                         pos += consumed;
                         continue;
@@ -817,7 +899,7 @@ fn scan_stream(
                 b'S' => {
                     // S message: single channel sample
                     if let Some(consumed) = try_parse_s_message(data, pos, state) {
-                        flush_bad_bytes(data, bad_pos, bad_count);
+                        flush_bad_bytes(state, data, bad_pos, bad_count);
                         bad_count = 0;
                         pos += consumed;
                         continue;
@@ -826,7 +908,7 @@ fn scan_stream(
                 b'M' => {
                     // M message: multi-sample burst
                     if let Some(consumed) = try_parse_m_message(data, pos, state) {
-                        flush_bad_bytes(data, bad_pos, bad_count);
+                        flush_bad_bytes(state, data, bad_pos, bad_count);
                         bad_count = 0;
                         pos += consumed;
                         continue;
@@ -835,7 +917,7 @@ fn scan_stream(
                 b'c' => {
                     // c message: expansion device channel
                     if let Some(consumed) = try_parse_c_message(data, pos, state) {
-                        flush_bad_bytes(data, bad_pos, bad_count);
+                        flush_bad_bytes(state, data, bad_pos, bad_count);
                         bad_count = 0;
                         pos += consumed;
                         continue;
@@ -852,11 +934,11 @@ fn scan_stream(
                 }
             }
 
-            if let Ok((msg, consumed)) = HeaderMessage::parse(data, pos) {
-                flush_bad_bytes(data, bad_pos, bad_count);
+            if let Ok(frame) = HeaderFrame::parse(data, pos, |a, b| sums.range(data, a, b)) {
+                flush_bad_bytes(state, data, bad_pos, bad_count);
                 bad_count = 0;
-                handle_header_message(&msg, state);
-                pos += consumed;
+                handle_header_message(&frame, state);
+                pos += frame.len;
                 continue;
             }
         }
@@ -870,26 +952,33 @@ fn scan_stream(
     }
 
     // Flush any remaining bad bytes
-    flush_bad_bytes(data, bad_pos, bad_count);
+    flush_bad_bytes(state, data, bad_pos, bad_count);
 
     pos
 }
 
 /// Handle a parsed header message: dispatch payload and update state.
-fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
-    let token = msg.token;
+fn handle_header_message(frame: &HeaderFrame, state: &mut ParserState) {
+    let token = frame.token;
 
     // GPS fast path
     if token == tokens::gps() || token == tokens::gps1() {
-        state.gps_data.extend_from_slice(&msg.payload);
+        state.samples += (frame.payload.len() * GPS_CHANNEL_DEFS.len()).div_ceil(GPS_RECORD_LEN);
+        if state.depth == 0 && state.samples <= state.max_samples {
+            state.gps_data.extend_from_slice(frame.payload);
+        }
         return;
     }
 
     // GNFI fast path
     if token == tokens::gnfi() {
-        state.gnfi_data.extend_from_slice(&msg.payload);
+        if state.depth == 0 {
+            state.gnfi_data.extend_from_slice(frame.payload);
+        }
         return;
     }
+
+    state.samples += HEADER_SAMPLES;
 
     if state.depth >= MAX_NESTING && (token == tokens::cnf() || token == tokens::enf()) {
         return;
@@ -897,16 +986,12 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
 
     // CNF: recursive parse
     if token == tokens::cnf() {
-        // Reset last_timecode for all accumulators (timecodes may restart)
-        for cat in &mut state.gc_data {
-            for acc in cat.iter_mut() {
-                acc.last_timecode = -1;
-            }
-        }
+        // Timecodes may restart
+        state.restarts += 1;
 
         // Recursively parse the CNF payload
-        let mut sub_state = ParserState::nested_in(state);
-        scan_stream(&msg.payload, &mut sub_state, None);
+        let sub_state = state.scan_nested(frame.payload);
+        state.samples = sub_state.samples;
 
         // Merge CHS and GRP from sub-parse. A later CNF re-definition wins
         // on names (matching the AIM DLL, which exposes the renamed channel
@@ -934,15 +1019,17 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
 
     // ENF: recursive parse — store sub-messages separately per ENF
     if token == tokens::enf() {
-        let mut sub_state = ParserState::nested_in(state);
-        scan_stream(&msg.payload, &mut sub_state, None);
+        let sub_state = state.scan_nested(frame.payload);
+        state.samples = sub_state.samples;
         // Store each ENF's sub-messages separately for expansion device extraction
         state.enf_sub_messages.push(sub_state.header_messages);
         return;
     }
 
+    let msg = frame.to_message();
+
     // Dispatch payload for state updates
-    let payload = messages::dispatch_payload(msg);
+    let payload = messages::dispatch_payload(&msg);
 
     match &payload {
         Payload::Chs(chs) => {
@@ -984,11 +1071,7 @@ fn handle_header_message(msg: &HeaderMessage, state: &mut ParserState) {
     }
 
     // Store message for metadata extraction
-    state
-        .header_messages
-        .entry(token)
-        .or_default()
-        .push(msg.clone());
+    state.header_messages.entry(token).or_default().push(msg);
 }
 
 /// Try to parse a G (group) message at the given position.
@@ -1015,6 +1098,7 @@ fn try_parse_g_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[0][index];
+    acc.follow_restarts(state.restarts);
     state.samples += acc.samples_per_message;
     if timecode > acc.last_timecode {
         acc.last_timecode = timecode;
@@ -1048,6 +1132,7 @@ fn try_parse_s_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[1][index];
+    acc.follow_restarts(state.restarts);
     state.samples += acc.samples_per_message;
     if timecode > acc.last_timecode {
         acc.last_timecode = timecode;
@@ -1081,7 +1166,7 @@ fn try_parse_m_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             .get(&(index as u16))
             .map(|c| c.chs.long_name())
             .unwrap_or_else(|| "unknown".to_string());
-        eprintln!("No ms understood for channel {}", ch_name);
+        state.warn(|| format!("No ms understood for channel {ch_name}"));
         return None;
     }
 
@@ -1099,6 +1184,7 @@ fn try_parse_m_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 
     let acc = &mut state.gc_data[3][index];
+    acc.follow_restarts(state.restarts);
 
     state.samples += count;
 
@@ -1168,6 +1254,7 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
                 return None;
             }
             let acc = &mut state.gc_data[2][index];
+            acc.follow_restarts(state.restarts);
             state.samples += acc.samples_per_message;
             if timecode > acc.last_timecode {
                 acc.last_timecode = timecode;
@@ -1185,8 +1272,8 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             }
             let timecode =
                 i32::from_le_bytes([data[pos + 7], data[pos + 8], data[pos + 9], data[pos + 10]]);
-            let b0 = data[pos + 11..pos + 13].to_vec();
-            let b1 = data[pos + 13..pos + 15].to_vec();
+            let b0 = [data[pos + 11], data[pos + 12]];
+            let b1 = [data[pos + 13], data[pos + 14]];
             let low = channel_field & 0xF;
             state.samples += 2;
             let entries = state.v2v3_by_cf.entry(channel_field).or_default();
@@ -1194,15 +1281,15 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             state.c_var_pos = pos_ctr.wrapping_add(1);
             if low == 0 || low == 8 {
                 // V2(base): V2[0]@tc, V2[1]@tc-4, priority 3
-                entries.push((timecode, b0, 3, pos_ctr));
-                entries.push((timecode - 4, b1, 3, pos_ctr));
+                entries.push(CSample::new(timecode, b0, 3));
+                entries.push(CSample::new(timecode.wrapping_sub(4), b1, 3));
                 state
                     .last_v2_base_tc
                     .insert(channel_field, (timecode, pos_ctr));
             } else {
                 // V2(+4): V2[0]@tc-2, V2[1]@tc-4, priority 1
-                entries.push((timecode - 2, b0, 1, pos_ctr));
-                entries.push((timecode - 4, b1, 1, pos_ctr));
+                entries.push(CSample::new(timecode.wrapping_sub(2), b0, 1));
+                entries.push(CSample::new(timecode.wrapping_sub(4), b1, 1));
                 state
                     .last_v2_plus4_tc
                     .insert(channel_field, (timecode, pos_ctr));
@@ -1214,27 +1301,26 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             if pos + 10 > data.len() || data[pos + 9] != b')' {
                 return None;
             }
-            let b = data[pos + 7..pos + 9].to_vec();
+            let b = [data[pos + 7], data[pos + 8]];
             let base_cf = channel_field ^ 0x4;
             let base_entry = state.last_v2_base_tc.get(&base_cf).copied();
             let plus4_entry = state.last_v2_plus4_tc.get(&channel_field).copied();
             let synth_tc = match (base_entry, plus4_entry) {
                 (Some((tc_b, pos_b)), Some((tc_p, pos_p))) => {
                     if pos_b >= pos_p {
-                        Some(tc_b - 2)
+                        Some(tc_b.wrapping_sub(2))
                     } else {
-                        Some(tc_p + 2)
+                        Some(tc_p.wrapping_add(2))
                     }
                 }
-                (Some((tc_b, _)), None) => Some(tc_b - 2),
-                (None, Some((tc_p, _))) => Some(tc_p + 2),
+                (Some((tc_b, _)), None) => Some(tc_b.wrapping_sub(2)),
+                (None, Some((tc_p, _))) => Some(tc_p.wrapping_add(2)),
                 (None, None) => None,
             };
             if let Some(tc) = synth_tc {
                 state.samples += 1;
                 let entries = state.v2v3_by_cf.entry(channel_field).or_default();
-                let pos_ctr = state.c_var_pos;
-                entries.push((tc, b, 2, pos_ctr));
+                entries.push(CSample::new(tc, b, 2));
             }
             state.c_var_pos = state.c_var_pos.wrapping_add(1);
             Some(10)
@@ -1310,38 +1396,34 @@ fn resolve_c_variants(state: &mut ParserState) {
     }
 
     // Phase 4 — per-channel sample collection with priority resolution.
-    let mut per_channel: HashMap<u16, HashMap<i32, (Vec<u8>, u8)>> = HashMap::new();
-    for (&cf, entries) in &state.v2v3_by_cf {
+    let mut per_channel: HashMap<u16, Vec<CSample>> = HashMap::new();
+    for (cf, entries) in std::mem::take(&mut state.v2v3_by_cf) {
         let Some(&ch_idx) = expansion_map.get(&cf) else {
             continue;
         };
-        let bucket = per_channel.entry(ch_idx).or_default();
-        for (tc, bytes, prio, _) in entries {
-            let slot = bucket.entry(*tc).or_insert_with(|| (Vec::new(), 0));
-            if *prio > slot.1 {
-                *slot = (bytes.clone(), *prio);
-            }
-        }
+        per_channel.entry(ch_idx).or_default().extend(entries);
     }
 
     // Phase 5 — migrate into gc_data[2] in strictly increasing tc order.
     // Row layout matches V1: 4 bytes tc + N bytes data. add_helper stays
     // at size + 12 (set by register_chs).
-    for (ch_idx, samples) in per_channel {
+    for (ch_idx, mut samples) in per_channel {
         let idx = ch_idx as usize;
         if idx >= state.gc_data[2].len() {
             continue;
         }
-        let mut tcs: Vec<i32> = samples.keys().copied().collect();
-        tcs.sort_unstable();
+        // The best sample of a timecode comes first, and the rest are skipped
+        // as repeats. The sort is stable, so the earliest of equals wins.
+        samples.sort_by_key(|s| (s.timecode, std::cmp::Reverse(s.priority)));
         let acc = &mut state.gc_data[2][idx];
-        for tc in tcs {
-            if tc <= acc.last_timecode {
+        acc.follow_restarts(state.restarts);
+        for s in samples {
+            if s.timecode <= acc.last_timecode {
                 continue;
             }
-            acc.last_timecode = tc;
-            acc.data.extend_from_slice(&tc.to_le_bytes());
-            acc.data.extend_from_slice(&samples[&tc].0);
+            acc.last_timecode = s.timecode;
+            acc.data.extend_from_slice(&s.timecode.to_le_bytes());
+            acc.data.extend_from_slice(&s.bytes);
         }
     }
 }
@@ -2435,7 +2517,9 @@ mod tests {
         assert!(!result.channel_data.contains_key(&0));
     }
 
-    fn assert_limit(stream: &[u8], samples: usize) {
+    /// The stream needs a limit of `samples` on top of its `headers`.
+    fn assert_limit(stream: &[u8], headers: usize, samples: usize) {
+        let samples = headers * HEADER_SAMPLES + samples;
         assert!(parse_xrk_with_limit(stream, None, samples).is_ok());
         assert!(matches!(
             parse_xrk_with_limit(stream, None, samples - 1),
@@ -2453,17 +2537,91 @@ mod tests {
             )
         };
         let m = make_m_message(0, 0, 5, &[0; 10]);
-        assert_limit(&build_xrk_stream(&[chs(0)], &[m]), 5);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[m]), 1, 5);
         let s = |tc| make_s_message(tc, 0, &[0; 2]);
-        assert_limit(&build_xrk_stream(&[chs(0)], &[s(1), s(2)]), 2);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[s(1), s(2)]), 1, 2);
         let c = |tc| make_c_message(0, tc, &[0; 2]);
-        assert_limit(&build_xrk_stream(&[chs(0)], &[c(1), c(2), c(3)]), 3);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[c(1), c(2), c(3)]), 1, 3);
         let grp = make_header_frame("GRP", 0, &make_grp_payload(9, &[0, 1]));
         let mut g = vec![b'(', b'G', 1, 0, 0, 0, 9, 0, 0, 0, 0, 0];
         g.push(b')');
-        assert_limit(&build_xrk_stream(&[chs(0), chs(1), grp], &[g]), 2);
+        assert_limit(&build_xrk_stream(&[chs(0), chs(1), grp], &[g]), 3, 2);
         let v2 = make_c_message_raw(0, 8, 0x84, 8, 100, &[0; 4]);
-        assert_limit(&build_xrk_stream(&[chs(0)], &[v2]), 2);
+        assert_limit(&build_xrk_stream(&[chs(0)], &[v2]), 1, 2);
+        let gps = make_header_frame("GPS", 0, &[0; 3 * GPS_RECORD_LEN]);
+        assert_limit(&gps, 0, 3 * GPS_CHANNEL_DEFS.len());
+    }
+
+    #[test]
+    fn a_nested_stream_spends_the_same_limit() {
+        let lap = make_header_frame("LAP", 0, &make_lap_payload(0, 1, 60_000, 60_000));
+        let gps = make_header_frame("GPS", 0, &[0; GPS_RECORD_LEN]);
+        let nested = build_xrk_stream(&[lap.clone(), lap, gps], &[]);
+        for token in ["CNF", "ENF"] {
+            let once = make_header_frame(token, 0, &nested);
+            assert_limit(&once, 3, GPS_CHANNEL_DEFS.len());
+            let twice = make_header_frame(token, 0, &once);
+            let stream = build_xrk_stream(&[once, twice], &[]);
+            assert_limit(&stream, 7, 2 * GPS_CHANNEL_DEFS.len());
+        }
+    }
+
+    #[test]
+    fn timecodes_may_restart_only_after_a_config_message() {
+        let chs = make_header_frame("CHS", 0, &make_chs_bytes(0, "X", "Ch", 20, 2, 1, 10_000));
+        let s = |tc| make_s_message(tc, 0, &[0; 2]);
+        let cnf = make_header_frame("CNF", 0, &[]);
+        let stream = [chs, s(5), s(4), cnf, s(1), s(1), s(2)].concat();
+        let result = parse_xrk(&stream, None).unwrap();
+        assert_eq!(result.channel_data[&0].timecodes.len(), 3);
+    }
+
+    #[test]
+    fn data_inside_a_config_message_is_not_kept() {
+        let chs = make_header_frame("CHS", 0, &make_chs_bytes(0, "X", "Ch", 20, 2, 1, 10_000));
+        let s = |tc| make_s_message(tc, 0, &[0; 2]);
+        let cnf = make_header_frame("CNF", 0, &build_xrk_stream(&[chs], &[s(1), s(2)]));
+        assert_limit(&cnf, 2, 0);
+        let result = parse_xrk(&build_xrk_stream(&[cnf], &[s(3)]), None).unwrap();
+        assert_eq!(result.channel_data[&0].timecodes, [0]);
+        assert_eq!(result.time_offset, 3);
+    }
+
+    #[test]
+    fn overlapping_headers_do_not_take_quadratic_time() {
+        let len = 4 << 20;
+        let mut stream = b"<hABCD".to_vec();
+        stream.resize(len, 0);
+        for pos in (0..len - 40).step_by(12) {
+            stream[pos..pos + 6].copy_from_slice(b"<hABCD");
+            let payload_len = (len - 8 - pos - 12) as i32;
+            stream[pos + 6..pos + 10].copy_from_slice(&payload_len.to_le_bytes());
+            stream[pos + 10..pos + 12].copy_from_slice(b"\0>");
+        }
+        stream[len - 8..].copy_from_slice(b"<ABCD\xff\xff>");
+        assert!(parse_xrk(&stream, None).unwrap().header_messages.len() <= 1);
+    }
+
+    #[test]
+    fn the_best_expansion_sample_of_a_timecode_is_kept() {
+        let mut chs = make_chs_bytes(0, "X", "Shock", 20, 2, 1, 2_000);
+        chs[4] = 7; // hardware_id
+        chs[16] = 1; // source_type
+        let header = make_header_frame("CHS", 0, &chs);
+        let fp16 = |a: u16, b: u16| [a.to_le_bytes(), b.to_le_bytes()].concat();
+        let (one, two, three, four) = (0x3c00, 0x4000, 0x4200, 0x4400);
+        let plus4 = make_c_message_raw(0, 0x14, 0x84, 8, 104, &fp16(two, four));
+        let base = make_c_message_raw(0, 0x10, 0x84, 8, 104, &fp16(one, three));
+        for data in [[plus4.clone(), base.clone()], [base, plus4]] {
+            let stream = build_xrk_stream(std::slice::from_ref(&header), &data);
+            let result = parse_xrk(&stream, None).unwrap();
+            let channel = &result.channel_data[&0];
+            assert_eq!(channel.timecodes, [0, 2, 4]);
+            let ChannelValues::Float32(values) = &channel.values else {
+                panic!("an fp16 channel decodes to f32");
+            };
+            assert_eq!(*values, [3.0, 2.0, 1.0]);
+        }
     }
 
     #[test]

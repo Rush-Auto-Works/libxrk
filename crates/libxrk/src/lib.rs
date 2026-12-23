@@ -25,6 +25,7 @@ pub mod tables;
 #[cfg(feature = "arrow")]
 pub mod arrow;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 pub use error::Error;
@@ -80,6 +81,10 @@ pub fn read_xrk(data: &[u8]) -> Result<XrkFile> {
 /// `max_samples` is [`Error::TooManySamples`], reported before the samples
 /// are held in memory. A few bytes can declare thousands of samples, so the
 /// input size alone does not bound the output.
+///
+/// Everything whose decoded form outgrows its bytes counts: a GPS record as one
+/// sample for each GPS channel, a stored header message as
+/// [`parser::HEADER_SAMPLES`].
 pub fn read_xrk_with_limit(data: &[u8], max_samples: usize) -> Result<XrkFile> {
     read(data, None, max_samples)
 }
@@ -300,26 +305,20 @@ fn get_trk_marker(result: &ParseResult) -> Option<(f64, f64)> {
 
 /// Decompress zlib-compressed data if detected, otherwise return as-is.
 /// XRZ files are XRK files compressed with zlib.
-pub fn decompress_if_zlib(data: &[u8]) -> Vec<u8> {
+pub fn decompress_if_zlib(data: &[u8]) -> Cow<'_, [u8]> {
     if data.len() < 2 {
-        return data.to_vec();
+        return Cow::Borrowed(data);
     }
     if data[0] == 0x78 && matches!(data[1], 0x01 | 0x9C | 0xDA) {
         use std::io::Read;
         let mut decoder = flate2::read::ZlibDecoder::new(data);
         let mut decompressed = Vec::new();
         match decoder.read_to_end(&mut decompressed) {
-            Ok(_) => decompressed,
-            Err(_) => {
-                if decompressed.is_empty() {
-                    data.to_vec()
-                } else {
-                    decompressed
-                }
-            }
+            Err(_) if decompressed.is_empty() => Cow::Borrowed(data),
+            _ => Cow::Owned(decompressed),
         }
     } else {
-        data.to_vec()
+        Cow::Borrowed(data)
     }
 }
 
@@ -330,8 +329,7 @@ mod tests {
     #[test]
     fn test_decompress_if_zlib_passthrough_non_zlib() {
         let data = b"hello world";
-        let result = decompress_if_zlib(data);
-        assert_eq!(result, data);
+        assert!(matches!(decompress_if_zlib(data), Cow::Borrowed(d) if d == data));
     }
 
     #[test]
@@ -343,7 +341,7 @@ mod tests {
     #[test]
     fn test_decompress_if_zlib_single_byte() {
         let result = decompress_if_zlib(&[0x78]);
-        assert_eq!(result, vec![0x78]);
+        assert_eq!(*result, [0x78]);
     }
 
     #[test]
@@ -357,7 +355,7 @@ mod tests {
         let compressed = encoder.finish().unwrap();
 
         let result = decompress_if_zlib(&compressed);
-        assert_eq!(result, original);
+        assert_eq!(*result, *original);
     }
 
     #[test]
@@ -366,6 +364,6 @@ mod tests {
         let data = [0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF];
         let result = decompress_if_zlib(&data);
         // Returns original since decompression fails and partial is empty
-        assert_eq!(result, data);
+        assert_eq!(*result, data);
     }
 }

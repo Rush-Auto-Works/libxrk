@@ -77,10 +77,83 @@ pub enum HeaderError {
     BadFooterClose,
 }
 
+/// Byte sums of a stream, kept for every block, so that a header checksum costs
+/// at most two blocks. Without them a stream of headers that each claim the
+/// rest of the file takes quadratic time.
+pub(crate) struct ByteSums {
+    before_block: Vec<u16>,
+}
+
+impl ByteSums {
+    const BLOCK: usize = 256;
+
+    pub(crate) fn new(data: &[u8]) -> Self {
+        let mut total = 0u16;
+        let mut before_block = Vec::with_capacity(data.len() / Self::BLOCK + 1);
+        before_block.push(0);
+        for block in data.chunks_exact(Self::BLOCK) {
+            total = total.wrapping_add(byte_sum(block));
+            before_block.push(total);
+        }
+        ByteSums { before_block }
+    }
+
+    fn before(&self, data: &[u8], pos: usize) -> u16 {
+        let block = pos / Self::BLOCK;
+        self.before_block[block].wrapping_add(byte_sum(&data[block * Self::BLOCK..pos]))
+    }
+
+    pub(crate) fn range(&self, data: &[u8], start: usize, end: usize) -> u16 {
+        if end - start <= Self::BLOCK {
+            return byte_sum(&data[start..end]);
+        }
+        self.before(data, end)
+            .wrapping_sub(self.before(data, start))
+    }
+}
+
+/// Sum of the bytes, wrapping at 16 bits as the logger's checksum does.
+fn byte_sum(bytes: &[u8]) -> u16 {
+    bytes
+        .iter()
+        .fold(0, |sum, &b| sum.wrapping_add(u16::from(b)))
+}
+
+/// A header message with validated framing whose payload is still in the stream.
+pub(crate) struct HeaderFrame<'a> {
+    pub token: u32,
+    pub version: u8,
+    pub payload: &'a [u8],
+    /// Bytes from the opcode to the end of the footer.
+    pub len: usize,
+}
+
+impl HeaderFrame<'_> {
+    pub(crate) fn to_message(&self) -> HeaderMessage {
+        HeaderMessage {
+            token: self.token,
+            version: self.version,
+            payload: self.payload.to_vec(),
+        }
+    }
+}
+
 impl HeaderMessage {
     /// Parse a header message from `data` at the given offset.
     /// Returns (HeaderMessage, bytes_consumed) on success.
     pub fn parse(data: &[u8], offset: usize) -> Result<(Self, usize), HeaderError> {
+        let frame = HeaderFrame::parse(data, offset, |start, end| byte_sum(&data[start..end]))?;
+        Ok((frame.to_message(), frame.len))
+    }
+}
+
+impl<'a> HeaderFrame<'a> {
+    /// `sum(start, end)` is the byte sum of `data[start..end]`.
+    pub(crate) fn parse(
+        data: &'a [u8],
+        offset: usize,
+        sum: impl Fn(usize, usize) -> u16,
+    ) -> Result<Self, HeaderError> {
         let remaining = data.len() - offset;
         if remaining < 20 {
             // Minimum: 2(op) + 4(tok) + 4(len) + 1(ver) + 1(>) + 0(payload) + 1(<) + 4(tok) + 2(sum) + 1(>)
@@ -95,7 +168,7 @@ impl HeaderMessage {
         }
 
         let wire_token = u32::from_le_bytes([d[2], d[3], d[4], d[5]]);
-        let payload_len = i32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
+        let payload_len = i32::from_le_bytes([d[6], d[7], d[8], d[9]]);
         let version = d[10];
 
         if d[11] != 0x3E {
@@ -103,19 +176,13 @@ impl HeaderMessage {
         }
 
         let payload_start = 12;
-        let payload_end = payload_start + payload_len;
-
-        if payload_end + 8 > remaining {
-            return Err(HeaderError::PayloadTooLong);
-        }
-
-        // Payload
-        let payload = &d[payload_start..payload_end];
-
-        // Checksum: sum of payload bytes truncated to u16 (wrapping is intentional)
-        let checksum: u16 = payload
-            .iter()
-            .fold(0u16, |acc, &b| acc.wrapping_add(b as u16));
+        // `remaining` is at least 20. A negative length is as unusable as one
+        // past the end.
+        let payload_end = usize::try_from(payload_len)
+            .ok()
+            .filter(|&len| len <= remaining - 20)
+            .map(|len| payload_start + len)
+            .ok_or(HeaderError::PayloadTooLong)?;
 
         // Footer
         let ftr = &d[payload_end..];
@@ -131,21 +198,16 @@ impl HeaderMessage {
         if footer_token != wire_token {
             return Err(HeaderError::TokenMismatch);
         }
-        if footer_checksum != checksum {
+        if footer_checksum != sum(offset + payload_start, offset + payload_end) {
             return Err(HeaderError::ChecksumMismatch);
         }
 
-        let token = strip_token_padding(wire_token);
-        let total_consumed = payload_end + 8;
-
-        Ok((
-            HeaderMessage {
-                token,
-                version,
-                payload: payload.to_vec(),
-            },
-            total_consumed,
-        ))
+        Ok(HeaderFrame {
+            token: strip_token_padding(wire_token),
+            version,
+            payload: &d[payload_start..payload_end],
+            len: payload_end + 8,
+        })
     }
 }
 
@@ -517,6 +579,29 @@ mod tests {
             HeaderMessage::parse(&frame, 0),
             Err(HeaderError::TooShort)
         ));
+    }
+
+    #[test]
+    fn a_payload_length_outside_the_data_is_an_error() {
+        for len in [-1, i32::MIN, 5, i32::MAX] {
+            let mut frame = make_test_frame("TST", 0, b"four");
+            frame[6..10].copy_from_slice(&len.to_le_bytes());
+            assert!(matches!(
+                HeaderMessage::parse(&frame, 0),
+                Err(HeaderError::PayloadTooLong)
+            ));
+        }
+    }
+
+    #[test]
+    fn block_sums_match_the_plain_sum() {
+        let data: Vec<u8> = (0..1500u32).map(|i| (i * 7 + i / 3) as u8).collect();
+        let sums = ByteSums::new(&data);
+        for start in (0..=data.len()).step_by(31) {
+            for end in (start..=data.len()).step_by(17).chain([data.len()]) {
+                assert_eq!(sums.range(&data, start, end), byte_sum(&data[start..end]));
+            }
+        }
     }
 
     #[test]
